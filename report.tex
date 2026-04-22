@@ -1,0 +1,201 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{float}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{subcaption}
+
+\title{Assignment 3: Transformer is All You Need\\
+\large Tiny Transformer for Next-Token Prediction on Shakespeare}
+\author{Zhai Yujia \\ \texttt{zhstella212@gmail.com}}
+\date{April 2026}
+
+\begin{document}
+\maketitle
+
+% ----------------------------------------------------------------
+\section{Introduction}
+This report presents the implementation and analysis of a Tiny Transformer language model trained on the Tiny Shakespeare corpus for next-token prediction. The model is built entirely from scratch using PyTorch, featuring Rotary Positional Embeddings (RoPE), multi-head causal self-attention, RMSNorm, and residual feed-forward layers. We analyze the model's training dynamics, attention patterns, and generation quality.
+
+% ----------------------------------------------------------------
+\section{Data Preparation}
+
+\textbf{Dataset.} We use the Tiny Shakespeare corpus ($\sim$1.1M characters), a concatenation of Shakespeare's works.
+
+\textbf{Tokenization.} A Byte Pair Encoding (BPE) tokenizer is trained on the corpus with a vocabulary size of 500. BPE captures meaningful subword units (e.g., ``ing'', ``the'', ``tion'') rather than single characters, improving both efficiency and coherence. The full text is encoded into 516,697 tokens.
+
+\textbf{Sequence Formatting.} The token stream is split into overlapping fixed-length sequences of 50 tokens with a stride of 25 (50\% overlap). For each sequence, the input is the first 50 tokens and the target is the same window shifted by one position, forming the standard next-token prediction setup:
+\begin{align*}
+    \textbf{Input:} &\quad [t_1, t_2, \ldots, t_{50}] \\
+    \textbf{Target:} &\quad [t_2, t_3, \ldots, t_{51}]
+\end{align*}
+
+\textbf{Data Split.} We use 80\% of the tokens for training (16,532 sequences) and 20\% for validation (4,131 sequences).
+
+% ----------------------------------------------------------------
+\section{Model Architecture}
+
+Table~\ref{tab:arch} summarizes the architecture. The model has 329,076 trainable parameters.
+
+\begin{table}[H]
+\centering
+\caption{Tiny Transformer architecture.}
+\label{tab:arch}
+\begin{tabular}{ll}
+\toprule
+\textbf{Component} & \textbf{Details} \\
+\midrule
+Token Embedding & \texttt{nn.Embedding}(500, 128), weight-tied with output head \\
+Positional Encoding & Rotary Positional Embedding (RoPE) \\
+Transformer Blocks & 2 layers \\
+Attention & 4 heads, head dim = 32, causal mask \\
+Feed-Forward & 128 $\to$ 256 $\to$ 128, GELU activation \\
+Normalization & RMSNorm (pre-norm architecture) \\
+Regularization & Dropout = 0.1 (attention, FFN, embedding) \\
+Output Head & Linear(128, 500), weight-tied with embedding \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Rotary Positional Embedding (RoPE)}
+Instead of additive sinusoidal positional encodings, we use RoPE (Su et al., 2021), which encodes position by rotating pairs of dimensions in the query and key vectors. For a position $m$ and dimension pair index $i$, the rotation is:
+\begin{equation}
+    \begin{pmatrix} q'_{2i} \\ q'_{2i+1} \end{pmatrix} =
+    \begin{pmatrix} \cos m\theta_i & -\sin m\theta_i \\ \sin m\theta_i & \cos m\theta_i \end{pmatrix}
+    \begin{pmatrix} q_{2i} \\ q_{2i+1} \end{pmatrix}, \quad
+    \theta_i = 10000^{-2i/d}
+\end{equation}
+The key advantage is that the dot product $q'^T k'$ naturally depends on the \emph{relative} position $(m - n)$, giving the model translation-equivariant position sensitivity without adding to the embedding space. RoPE is applied inside each attention layer to Q and K after linear projection, while V remains unrotated.
+
+\subsection{RMSNorm}
+We use Root Mean Square Layer Normalization instead of standard LayerNorm:
+\begin{equation}
+    \text{RMSNorm}(x) = \frac{x}{\sqrt{\frac{1}{d}\sum_{i=1}^{d} x_i^2 + \epsilon}} \odot \gamma
+\end{equation}
+RMSNorm omits the mean-centering step, making it computationally cheaper while maintaining comparable performance.
+
+\subsection{Causal Masking}
+A upper-triangular mask is applied to attention scores before softmax, setting future positions to $-\infty$. This ensures each token can only attend to itself and preceding tokens, which is essential for autoregressive language modeling.
+
+% ----------------------------------------------------------------
+\section{Training}
+
+\textbf{Optimizer:} AdamW with learning rate $10^{-3}$, weight decay 0.01, and cosine annealing schedule.
+
+\textbf{Loss:} Cross-entropy loss over the full vocabulary at each position.
+
+\textbf{Gradient clipping:} Max norm 1.0 for stability.
+
+\textbf{Epochs:} 10 (selected based on preliminary runs showing overfitting beyond this point without dropout).
+
+\textbf{Weight initialization:} All linear and embedding weights initialized from $\mathcal{N}(0, 0.02)$; biases set to zero.
+
+\subsection{Training and Validation Loss}
+
+Figure~\ref{fig:loss} shows the loss curves. Training loss decreases steadily from 4.30 to 3.03, while validation loss decreases from 3.86 to 3.42. The gap between training and validation loss remains moderate, indicating that dropout successfully mitigates overfitting. Earlier experiments without dropout showed validation loss increasing after epoch 5.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.75\textwidth]{figures/loss_curves.png}
+    \caption{Training and validation cross-entropy loss over 10 epochs.}
+    \label{fig:loss}
+\end{figure}
+
+\subsection{Perplexity}
+
+The primary evaluation metric is perplexity: $\text{PPL} = \exp(\mathcal{L}_{\text{val}})$. Figure~\ref{fig:ppl} shows perplexity decreasing from 47.25 to \textbf{30.65}. This means the model's uncertainty is equivalent to choosing uniformly among $\sim$31 tokens at each step---a significant reduction from the vocabulary size of 500.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.75\textwidth]{figures/perplexity_curve.png}
+    \caption{Validation perplexity over epochs. Final PPL = 30.65.}
+    \label{fig:ppl}
+\end{figure}
+
+% ----------------------------------------------------------------
+\section{Attention Visualization \& Interpretation}
+
+\subsection{Attention Heatmaps}
+
+Figure~\ref{fig:attn} shows the attention patterns across all 2 layers and 4 heads for the input ``\texttt{ROMEO: O, she doth teach the torches to burn bright!}''. Several patterns emerge:
+
+\begin{itemize}[nosep]
+    \item \textbf{Diagonal / local attention:} Several heads exhibit strong diagonal patterns, attending primarily to the immediately preceding token. This captures local bigram-like dependencies.
+    \item \textbf{Vertical stripes:} Some heads show vertical stripes on specific tokens (e.g., punctuation, common words like ``the''), indicating that certain tokens serve as ``anchor'' positions that many subsequent tokens attend to.
+    \item \textbf{Layer specialization:} Layer 1 heads tend to capture more local, positional patterns, while Layer 2 heads show broader, more distributed attention, suggesting hierarchical feature extraction.
+    \item \textbf{Head diversity:} Different heads within the same layer attend to different aspects, confirming that multi-head attention learns complementary representations.
+\end{itemize}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{figures/attention_heatmaps.png}
+    \caption{Attention heatmaps for all layers and heads on a sample Shakespeare sequence.}
+    \label{fig:attn}
+\end{figure}
+
+\subsection{Attention Evolution During Training}
+
+Figure~\ref{fig:evo} visualizes how attention patterns in Layer~1, Head~1 evolve from random initialization through training. At epoch 0 (random init), attention is nearly uniform across all positions. By epoch 1, the causal structure begins to emerge with a slight diagonal emphasis. By epochs 6--10, the model develops clear, structured attention patterns with strong local attention and selective long-range dependencies.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{figures/attention_evolution.png}
+    \caption{Evolution of attention patterns (Layer 1, Head 1) from random initialization through training.}
+    \label{fig:evo}
+\end{figure}
+
+% ----------------------------------------------------------------
+\section{Sample Generations}
+
+Below are sample outputs from the trained model using top-$k$ sampling ($k=40$, temperature=0.8):
+
+\begin{quote}
+\textbf{Prompt:} ``ROMEO:'' \\
+\textbf{Output:} \textit{How, good my mother! I do cheek you, Stand force? Well, my lord, we'll keep my body Of this late! and your graced side, I'll pain myself; and that weeping...}
+\end{quote}
+
+\begin{quote}
+\textbf{Prompt:} ``To be or not to be'' \\
+\textbf{Output:} \textit{To be or not to be. BENVOLIO: Have you well. ROMEO: Where's your love, that I know, And great the queen of air...}
+\end{quote}
+
+The model generates grammatically plausible Shakespearean dialogue with appropriate character names, punctuation, and dramatic phrasing. While semantic coherence degrades over longer spans (expected for a 329K-parameter model), the local fluency demonstrates that the transformer has learned meaningful language patterns.
+
+% ----------------------------------------------------------------
+\section{Discussion \& Reflection}
+
+\textbf{Attention map patterns.}
+The attention maps reveal a clear division of labor: some heads specialize in local/positional patterns (attending to nearby tokens), while others capture longer-range dependencies or focus on structurally important tokens like punctuation and character names. This aligns with findings in larger transformer models where different heads learn distinct linguistic functions.
+
+\textbf{Hyperparameter impact.}
+\begin{itemize}[nosep]
+    \item \textit{Learning rate} had the greatest impact on stability. Initial experiments with $3 \times 10^{-4}$ converged too slowly, while $10^{-3}$ with cosine annealing gave smooth convergence.
+    \item \textit{Dropout} was critical---without it, validation loss began increasing after epoch 5 (PPL climbing from 30 to 39 by epoch 22). With dropout = 0.1, the model trains stably for 10 epochs without overfitting.
+    \item \textit{Weight initialization} ($\sigma = 0.02$) resolved an initial instability where epoch-1 loss was 42 (far above the expected $\ln(500) \approx 6.2$), caused by the interaction between embedding scaling and weight tying.
+\end{itemize}
+
+\textbf{Attention evolution.}
+Attention transitions from near-uniform (random init) to structured patterns within the first few epochs. The rapid emergence of diagonal/local attention suggests that learning nearby token dependencies is the model's first priority, with longer-range patterns developing later as training progresses.
+
+\textbf{Role of positional encodings.}
+RoPE injects position information directly into the attention computation by rotating Q and K vectors. Without any positional encoding, the model would be permutation-invariant and unable to distinguish token order---critical for language modeling where word order determines meaning. RoPE's relative-position formulation is particularly well-suited for causal language models, as it naturally captures how far apart two tokens are rather than their absolute positions.
+
+\textbf{Runtime and memory.}
+The primary bottleneck is the $O(T^2 \cdot d)$ attention computation. With sequence length $T = 50$ and a small model, this is negligible ($\sim$2 minutes total training on GPU). For longer sequences, the quadratic attention cost would dominate. Memory is dominated by storing attention matrices ($B \times H \times T \times T$) during training for backpropagation. Weight tying between the embedding and output head reduces parameter count by $\sim$64K (500 $\times$ 128), which is significant for this tiny model.
+
+% ----------------------------------------------------------------
+\section{AI Tool Usage Disclosure}
+
+Claude (Anthropic) was used as a coding assistant for:
+\begin{itemize}[nosep]
+    \item Scaffolding the initial code structure and boilerplate (data loading, training loop, visualization functions).
+    \item Debugging issues such as the tokenizer decoder configuration and initial loss instability.
+    \item Drafting this report.
+\end{itemize}
+All core architectural components (RoPE, RMSNorm, causal self-attention, feed-forward network) were reviewed and understood by the author. Hyperparameter tuning decisions (learning rate, dropout, epochs) were made based on iterative experimentation and analysis of training logs.
+
+\end{document}
